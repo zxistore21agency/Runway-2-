@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-crimson: #9E1B22;
+  --color-crimson-dark: #7D151B;
+  --color-crimson-soft: #F9EFEF;
+  --color-gold: #B08D57;
+  --color-canvas: #FAF8F6;
+  --color-ink: #1C1917;
+  --color-muted: #57534E;
+  --color-hairline: #EAE5E2;
+}
+
+:root {
+  --brand-primary: #9E1B22;
+  --brand-primary-hover: #7D151B;
+  --brand-surface: #F9EFEF;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: #1C1917;
+    background-color: #FAF8F6;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+  .print-receipt {
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+  }
+}

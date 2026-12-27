@@ -1,0 +1,768 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function emailKey(email) {
+      return email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptNum(data, field) {
+      return !(field in data) || (data[field] is number && data[field] >= 0 && data[field] <= 10000000);
+    }
+
+    function isOptBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isOptList(data, field, maxLen) {
+      return !(field in data) || (data[field] is list && data[field].size() <= maxLen);
+    }
+
+    function isSuperAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'cbsmr562@gmail.com' ||
+        exists(/databases/$(database)/documents/platform_admins/$(request.auth.uid))
+      );
+    }
+
+    function restaurantExists(restaurantId) {
+      return exists(/databases/$(database)/documents/restaurants/$(restaurantId));
+    }
+
+    function getRestaurant(restaurantId) {
+      return get(/databases/$(database)/documents/restaurants/$(restaurantId)).data;
+    }
+
+    function isRestaurantAccessible(restaurantId) {
+      return restaurantExists(restaurantId) &&
+             getRestaurant(restaurantId).accessEnabled == true &&
+             getRestaurant(restaurantId).subscriptionStatus == 'active';
+    }
+
+    function isRestaurantOwner(restaurantId) {
+      return isVerified() &&
+             restaurantExists(restaurantId) &&
+             getRestaurant(restaurantId).ownerUid == request.auth.uid;
+    }
+
+    function isRestaurantStaff(restaurantId) {
+      return isVerified() &&
+             exists(/databases/$(database)/documents/restaurants/$(restaurantId)/staff/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/restaurants/$(restaurantId)/staff/$(request.auth.uid)).data.active == true;
+    }
+
+    function getStaffRole(restaurantId) {
+      return get(/databases/$(database)/documents/restaurants/$(restaurantId)/staff/$(request.auth.uid)).data.role;
+    }
+
+    function isTenantMember(restaurantId) {
+      return isRestaurantOwner(restaurantId) || isRestaurantStaff(restaurantId);
+    }
+
+    function isTenantManager(restaurantId) {
+      return isRestaurantOwner(restaurantId) ||
+             (isRestaurantStaff(restaurantId) && getStaffRole(restaurantId) == 'manager');
+    }
+
+    function hasValidStaffInvite(restaurantId, email, role) {
+      return exists(/databases/$(database)/documents/staff_directory/$(emailKey(email))) &&
+             get(/databases/$(database)/documents/staff_directory/$(emailKey(email))).data.restaurantId == restaurantId &&
+             get(/databases/$(database)/documents/staff_directory/$(emailKey(email))).data.role == role &&
+             get(/databases/$(database)/documents/staff_directory/$(emailKey(email))).data.active == true;
+    }
+
+    function hasValidQrToken(restaurantId, token, tableId, tableNumber) {
+      return isValidId(token) &&
+             isValidId(tableId) &&
+             exists(/databases/$(database)/documents/restaurants/$(restaurantId)/qr_tokens/$(token)) &&
+             get(/databases/$(database)/documents/restaurants/$(restaurantId)/qr_tokens/$(token)).data.active == true &&
+             get(/databases/$(database)/documents/restaurants/$(restaurantId)/qr_tokens/$(token)).data.tableId == tableId &&
+             get(/databases/$(database)/documents/restaurants/$(restaurantId)/qr_tokens/$(token)).data.tableNumber == tableNumber;
+    }
+
+    function autoApproveAllowed() {
+      return !exists(/databases/$(database)/documents/platform_settings/global) ||
+             get(/databases/$(database)/documents/platform_settings/global).data.autoApproveRestaurants == true;
+    }
+
+    // Entity Validators
+    function isValidPlatformSettings(d) {
+      return d.keys().hasAll(['autoApproveRestaurants', 'defaultPlanId', 'supportEmail', 'platformName']) &&
+             d.keys().hasOnly(['autoApproveRestaurants', 'defaultPlanId', 'reminderDays', 'supportEmail', 'supportPhone', 'platformName', 'updatedAt']) &&
+             d.autoApproveRestaurants is bool &&
+             isValidId(d.defaultPlanId) &&
+             isStr(d.supportEmail, 3, 160) &&
+             isStr(d.platformName, 1, 60) &&
+             isOptStr(d, 'supportPhone', 40) &&
+             isOptList(d, 'reminderDays', 10);
+    }
+
+    function isValidPlatformAdmin(d) {
+      return d.keys().hasAll(['uid', 'email', 'name']) &&
+             d.keys().hasOnly(['uid', 'email', 'name', 'createdAt']) &&
+             isValidId(d.uid) &&
+             isStr(d.email, 3, 160) &&
+             isStr(d.name, 1, 100);
+    }
+
+    function isValidPlan(d) {
+      return d.keys().hasAll(['name', 'code', 'durationDays', 'price', 'currency', 'active']) &&
+             d.keys().hasOnly(['name', 'code', 'durationDays', 'price', 'currency', 'maxTables', 'maxStaff', 'features', 'isDefault', 'active', 'description', 'updatedAt']) &&
+             isStr(d.name, 1, 80) &&
+             isStr(d.code, 1, 40) &&
+             d.durationDays is number && d.durationDays >= 1 && d.durationDays <= 3650 &&
+             d.price is number && d.price >= 0 && d.price <= 1000000 &&
+             isStr(d.currency, 1, 8) &&
+             d.active is bool &&
+             isOptNum(d, 'maxTables') &&
+             isOptNum(d, 'maxStaff') &&
+             isOptList(d, 'features', 20) &&
+             isOptBool(d, 'isDefault') &&
+             isOptStr(d, 'description', 300);
+    }
+
+    function isValidUserProfile(d, uid) {
+      return d.keys().hasAll(['uid', 'email', 'displayName']) &&
+             d.keys().hasOnly(['uid', 'email', 'displayName', 'restaurantId', 'role', 'updatedAt']) &&
+             d.uid == uid &&
+             isStr(d.email, 3, 160) &&
+             isStr(d.displayName, 1, 120) &&
+             isOptStr(d, 'restaurantId', 128) &&
+             (!('role' in d) || d.role in ['owner', 'manager', 'waiter', 'cashier', 'kitchen']);
+    }
+
+    function isValidStaffDirectory(d) {
+      return d.keys().hasAll(['email', 'restaurantId', 'staffDocId', 'role', 'active']) &&
+             d.keys().hasOnly(['email', 'restaurantId', 'staffDocId', 'role', 'active', 'updatedAt']) &&
+             isStr(d.email, 3, 160) &&
+             isValidId(d.restaurantId) &&
+             isValidId(d.staffDocId) &&
+             d.role in ['manager', 'waiter', 'cashier', 'kitchen'] &&
+             d.active is bool;
+    }
+
+    function isValidRestaurant(d) {
+      return d.keys().hasAll(['restaurantId', 'name', 'ownerUid', 'ownerName', 'ownerEmail', 'accessEnabled', 'subscriptionStatus', 'subscriptionPlanId']) &&
+             d.keys().hasOnly([
+               'restaurantId', 'name', 'ownerUid', 'ownerName', 'ownerEmail', 'mobile', 'address',
+               'category', 'gstin', 'logoUrl', 'brandColor', 'accentColor', 'businessHours',
+               'currency', 'taxRate', 'receiptFooter', 'googleReviewUrl', 'upiId', 'upiName',
+               'accessEnabled', 'approvalStatus', 'subscriptionPlanId', 'subscriptionPlanName',
+               'subscriptionStatus', 'subscriptionStart', 'subscriptionExpiry', 'suspendedReason',
+               'menuVisible', 'voiceEnabled', 'voiceVolume', 'voiceGender', 'voiceRepeatSeconds',
+               'kitchenSoundEnabled', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(d.restaurantId) &&
+             isStr(d.name, 1, 120) &&
+             isValidId(d.ownerUid) &&
+             isStr(d.ownerName, 1, 120) &&
+             isStr(d.ownerEmail, 3, 160) &&
+             d.accessEnabled is bool &&
+             d.subscriptionStatus in ['active', 'expired', 'suspended', 'pending'] &&
+             isStr(d.subscriptionPlanId, 1, 64) &&
+             isOptStr(d, 'mobile', 32) &&
+             isOptStr(d, 'address', 300) &&
+             isOptStr(d, 'category', 80) &&
+             isOptStr(d, 'gstin', 32) &&
+             isOptStr(d, 'logoUrl', 600) &&
+             isOptStr(d, 'brandColor', 20) &&
+             isOptStr(d, 'accentColor', 20) &&
+             isOptStr(d, 'businessHours', 120) &&
+             isOptStr(d, 'currency', 8) &&
+             isOptNum(d, 'taxRate') &&
+             isOptStr(d, 'receiptFooter', 240) &&
+             isOptStr(d, 'googleReviewUrl', 400) &&
+             isOptStr(d, 'upiId', 120) &&
+             isOptStr(d, 'upiName', 120) &&
+             (!('approvalStatus' in d) || d.approvalStatus in ['approved', 'pending', 'rejected']) &&
+             isOptStr(d, 'subscriptionPlanName', 80) &&
+             isOptStr(d, 'suspendedReason', 300) &&
+             isOptBool(d, 'menuVisible') &&
+             isOptBool(d, 'voiceEnabled') &&
+             isOptNum(d, 'voiceVolume') &&
+             (!('voiceGender' in d) || d.voiceGender in ['female', 'male']) &&
+             isOptNum(d, 'voiceRepeatSeconds') &&
+             isOptBool(d, 'kitchenSoundEnabled');
+    }
+
+    function isValidRestaurantPublic(d) {
+      return d.keys().hasAll(['restaurantId', 'name', 'accessEnabled', 'subscriptionStatus']) &&
+             d.keys().hasOnly([
+               'restaurantId', 'name', 'logoUrl', 'brandColor', 'accentColor', 'category',
+               'address', 'businessHours', 'currency', 'taxRate', 'googleReviewUrl',
+               'upiId', 'upiName', 'menuVisible', 'accessEnabled', 'subscriptionStatus', 'updatedAt'
+             ]) &&
+             isValidId(d.restaurantId) &&
+             isStr(d.name, 1, 120) &&
+             d.accessEnabled is bool &&
+             d.subscriptionStatus in ['active', 'expired', 'suspended', 'pending'] &&
+             isOptStr(d, 'logoUrl', 600) &&
+             isOptStr(d, 'brandColor', 20) &&
+             isOptStr(d, 'accentColor', 20) &&
+             isOptStr(d, 'category', 80) &&
+             isOptStr(d, 'address', 300) &&
+             isOptStr(d, 'businessHours', 120) &&
+             isOptStr(d, 'currency', 8) &&
+             isOptNum(d, 'taxRate') &&
+             isOptStr(d, 'googleReviewUrl', 400) &&
+             isOptStr(d, 'upiId', 120) &&
+             isOptStr(d, 'upiName', 120) &&
+             isOptBool(d, 'menuVisible');
+    }
+
+    function isValidStaff(d) {
+      return d.keys().hasAll(['name', 'email', 'role', 'active']) &&
+             d.keys().hasOnly(['name', 'email', 'phone', 'role', 'active', 'assignedTableIds', 'linkedUid', 'createdAt', 'updatedAt']) &&
+             isStr(d.name, 1, 120) &&
+             isStr(d.email, 3, 160) &&
+             isOptStr(d, 'phone', 32) &&
+             d.role in ['manager', 'waiter', 'cashier', 'kitchen'] &&
+             d.active is bool &&
+             isOptList(d, 'assignedTableIds', 50) &&
+             isOptStr(d, 'linkedUid', 128);
+    }
+
+    function isValidCategory(d) {
+      return d.keys().hasAll(['name', 'sortOrder', 'active']) &&
+             d.keys().hasOnly(['name', 'description', 'sortOrder', 'active', 'updatedAt']) &&
+             isStr(d.name, 1, 80) &&
+             isOptStr(d, 'description', 200) &&
+             d.sortOrder is number && d.sortOrder >= 0 && d.sortOrder <= 1000 &&
+             d.active is bool;
+    }
+
+    function isValidMenuItem(d) {
+      return d.keys().hasAll(['categoryId', 'name', 'price', 'vegType', 'available', 'soldOut', 'popular']) &&
+             d.keys().hasOnly(['categoryId', 'name', 'description', 'price', 'imageUrl', 'vegType', 'available', 'soldOut', 'popular', 'prepTimeMin', 'variants', 'addons', 'updatedAt']) &&
+             isStr(d.categoryId, 1, 128) &&
+             isStr(d.name, 1, 120) &&
+             isOptStr(d, 'description', 500) &&
+             d.price is number && d.price >= 0 && d.price <= 1000000 &&
+             isOptStr(d, 'imageUrl', 600) &&
+             d.vegType in ['veg', 'non-veg', 'egg', 'vegan'] &&
+             d.available is bool &&
+             d.soldOut is bool &&
+             d.popular is bool &&
+             isOptNum(d, 'prepTimeMin') &&
+             isOptList(d, 'variants', 20) &&
+             isOptList(d, 'addons', 20);
+    }
+
+    function isValidTable(d) {
+      return d.keys().hasAll(['tableNumber', 'label', 'capacity', 'status', 'qrToken']) &&
+             d.keys().hasOnly(['tableNumber', 'label', 'capacity', 'status', 'qrToken', 'assignedWaiterId', 'assignedWaiterName', 'activeOrderId', 'updatedAt']) &&
+             isStr(d.tableNumber, 1, 16) &&
+             isStr(d.label, 1, 60) &&
+             d.capacity is number && d.capacity >= 1 && d.capacity <= 100 &&
+             d.status in ['available', 'occupied', 'reserved', 'billing'] &&
+             isValidId(d.qrToken) &&
+             isOptStr(d, 'assignedWaiterId', 128) &&
+             isOptStr(d, 'assignedWaiterName', 120) &&
+             isOptStr(d, 'activeOrderId', 128);
+    }
+
+    function isValidQrToken(d, restaurantId) {
+      return d.keys().hasAll(['restaurantId', 'tableId', 'tableNumber', 'active']) &&
+             d.keys().hasOnly(['restaurantId', 'tableId', 'tableNumber', 'label', 'active', 'createdAt']) &&
+             d.restaurantId == restaurantId &&
+             isValidId(d.tableId) &&
+             isStr(d.tableNumber, 1, 16) &&
+             isOptStr(d, 'label', 60) &&
+             d.active is bool;
+    }
+
+    function isValidOrder(d) {
+      return d.keys().hasAll(['orderNumber', 'orderType', 'status', 'items', 'subtotal', 'taxAmount', 'grandTotal']) &&
+             d.keys().hasOnly([
+               'orderNumber', 'tableId', 'tableNumber', 'qrToken', 'trackingId', 'orderType',
+               'status', 'items', 'subtotal', 'taxAmount', 'discountAmount', 'grandTotal',
+               'customerName', 'customerPhone', 'notes', 'cancelledReason', 'createdByRole',
+               'statusHistory', 'createdAt', 'updatedAt'
+             ]) &&
+             isStr(d.orderNumber, 1, 32) &&
+             d.orderType in ['qr_dine_in', 'waiter_dine_in', 'counter', 'takeaway', 'delivery'] &&
+             d.status in ['new', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'] &&
+             d.items is list && d.items.size() >= 1 && d.items.size() <= 50 &&
+             d.subtotal is number && d.subtotal >= 0 && d.subtotal <= 10000000 &&
+             d.taxAmount is number && d.taxAmount >= 0 && d.taxAmount <= 10000000 &&
+             d.grandTotal is number && d.grandTotal >= 0 && d.grandTotal <= 10000000 &&
+             isOptStr(d, 'tableId', 128) &&
+             isOptStr(d, 'tableNumber', 16) &&
+             isOptStr(d, 'qrToken', 64) &&
+             isOptStr(d, 'trackingId', 64) &&
+             isOptNum(d, 'discountAmount') &&
+             isOptStr(d, 'customerName', 120) &&
+             isOptStr(d, 'customerPhone', 32) &&
+             isOptStr(d, 'notes', 400) &&
+             isOptStr(d, 'cancelledReason', 240) &&
+             isOptStr(d, 'createdByRole', 32) &&
+             isOptList(d, 'statusHistory', 30);
+    }
+
+    function isValidOrderStatusMirror(d) {
+      return d.keys().hasAll(['orderId', 'orderNumber', 'status', 'grandTotal']) &&
+             d.keys().hasOnly(['orderId', 'orderNumber', 'tableNumber', 'status', 'grandTotal', 'itemCount', 'updatedAt']) &&
+             isValidId(d.orderId) &&
+             isStr(d.orderNumber, 1, 32) &&
+             d.status in ['new', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled'] &&
+             d.grandTotal is number && d.grandTotal >= 0 && d.grandTotal <= 10000000 &&
+             isOptStr(d, 'tableNumber', 16) &&
+             isOptNum(d, 'itemCount');
+    }
+
+    function isValidWaiterCall(d) {
+      return d.keys().hasAll(['tableId', 'tableNumber', 'callType', 'status']) &&
+             d.keys().hasOnly(['tableId', 'tableNumber', 'qrToken', 'callType', 'status', 'acceptedByUid', 'acceptedByName', 'note', 'createdAt', 'acceptedAt', 'completedAt']) &&
+             isStr(d.tableId, 1, 128) &&
+             isStr(d.tableNumber, 1, 16) &&
+             isOptStr(d, 'qrToken', 64) &&
+             d.callType in ['waiter', 'bill', 'water', 'assistance'] &&
+             d.status in ['pending', 'accepted', 'arrived', 'completed'] &&
+             isOptStr(d, 'acceptedByUid', 128) &&
+             isOptStr(d, 'acceptedByName', 120) &&
+             isOptStr(d, 'note', 200);
+    }
+
+    function isValidBill(d) {
+      return d.keys().hasAll(['billNumber', 'items', 'subtotal', 'taxAmount', 'grandTotal', 'paymentMode', 'paymentStatus', 'paidAmount']) &&
+             d.keys().hasOnly([
+               'billNumber', 'orderId', 'tableId', 'tableNumber', 'customerName', 'customerPhone',
+               'items', 'subtotal', 'discountAmount', 'taxRate', 'taxAmount', 'grandTotal',
+               'splitCount', 'paymentMode', 'paymentStatus', 'paidAmount', 'upiRef', 'notes',
+               'createdAt', 'updatedAt'
+             ]) &&
+             isStr(d.billNumber, 1, 32) &&
+             d.items is list && d.items.size() >= 1 && d.items.size() <= 60 &&
+             d.subtotal is number && d.subtotal >= 0 && d.subtotal <= 10000000 &&
+             d.taxAmount is number && d.taxAmount >= 0 && d.taxAmount <= 10000000 &&
+             d.grandTotal is number && d.grandTotal >= 0 && d.grandTotal <= 10000000 &&
+             d.paymentMode in ['cash', 'upi', 'card', 'other'] &&
+             d.paymentStatus in ['unpaid', 'partially_paid', 'paid', 'refunded'] &&
+             d.paidAmount is number && d.paidAmount >= 0 && d.paidAmount <= 10000000 &&
+             isOptStr(d, 'orderId', 128) &&
+             isOptStr(d, 'tableId', 128) &&
+             isOptStr(d, 'tableNumber', 16) &&
+             isOptStr(d, 'customerName', 120) &&
+             isOptStr(d, 'customerPhone', 32) &&
+             isOptNum(d, 'discountAmount') &&
+             isOptNum(d, 'taxRate') &&
+             isOptNum(d, 'splitCount') &&
+             isOptStr(d, 'upiRef', 120) &&
+             isOptStr(d, 'notes', 240);
+    }
+
+    function isValidCustomer(d) {
+      return d.keys().hasAll(['name', 'totalOrders', 'totalSpent']) &&
+             d.keys().hasOnly(['name', 'phone', 'email', 'totalOrders', 'totalSpent', 'feedback', 'lastVisitAt']) &&
+             isStr(d.name, 1, 120) &&
+             isOptStr(d, 'phone', 32) &&
+             isOptStr(d, 'email', 160) &&
+             d.totalOrders is number && d.totalOrders >= 0 && d.totalOrders <= 100000 &&
+             d.totalSpent is number && d.totalSpent >= 0 && d.totalSpent <= 100000000 &&
+             isOptStr(d, 'feedback', 400);
+    }
+
+    function isValidNotification(d) {
+      return d.keys().hasAll(['type', 'title', 'message', 'read']) &&
+             d.keys().hasOnly(['type', 'title', 'message', 'targetRole', 'read', 'createdAt']) &&
+             d.type in ['order', 'kitchen', 'waiter_call', 'payment', 'subscription', 'system'] &&
+             isStr(d.title, 1, 120) &&
+             isStr(d.message, 1, 400) &&
+             isOptStr(d, 'targetRole', 32) &&
+             d.read is bool;
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['actorUid', 'action']) &&
+             d.keys().hasOnly(['actorUid', 'actorEmail', 'action', 'details', 'createdAt']) &&
+             isValidId(d.actorUid) &&
+             isOptStr(d, 'actorEmail', 160) &&
+             isStr(d.action, 1, 120) &&
+             isOptStr(d, 'details', 400);
+    }
+
+    function isValidSubscriptionPayment(d) {
+      return d.keys().hasAll(['restaurantId', 'restaurantName', 'planId', 'planName', 'amount', 'status']) &&
+             d.keys().hasOnly(['restaurantId', 'restaurantName', 'planId', 'planName', 'amount', 'currency', 'status', 'paymentMode', 'reference', 'periodStart', 'periodEnd', 'notes', 'createdAt']) &&
+             isValidId(d.restaurantId) &&
+             isStr(d.restaurantName, 1, 120) &&
+             isStr(d.planId, 1, 64) &&
+             isStr(d.planName, 1, 80) &&
+             d.amount is number && d.amount >= 0 && d.amount <= 1000000 &&
+             d.status in ['paid', 'pending', 'failed', 'refunded'] &&
+             isOptStr(d, 'currency', 8) &&
+             isOptStr(d, 'paymentMode', 32) &&
+             isOptStr(d, 'reference', 120) &&
+             isOptStr(d, 'notes', 300);
+    }
+
+    function isValidSupportInquiry(d) {
+      return d.keys().hasAll(['name', 'email', 'message', 'status']) &&
+             d.keys().hasOnly(['name', 'email', 'phone', 'restaurantName', 'message', 'status', 'createdAt']) &&
+             isStr(d.name, 1, 120) &&
+             isStr(d.email, 3, 160) &&
+             isOptStr(d, 'phone', 32) &&
+             isOptStr(d, 'restaurantName', 120) &&
+             isStr(d.message, 5, 1000) &&
+             d.status in ['open', 'resolved'];
+    }
+
+    // Platform Settings
+    match /platform_settings/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if isSuperAdmin();
+      allow create, update: if isSuperAdmin() && isValidId(docId) && isValidPlatformSettings(incoming());
+      allow delete: if false;
+    }
+
+    // Super Admin Registry
+    match /platform_admins/{uid} {
+      allow get: if isSuperAdmin() || (isSignedIn() && request.auth.uid == uid);
+      allow list: if isSuperAdmin();
+      allow create, update: if isSuperAdmin() && isValidId(uid) && isValidPlatformAdmin(incoming());
+      allow delete: if isSuperAdmin() && isValidId(uid);
+    }
+
+    // Subscription Plans (public catalog, Super Admin writes)
+    match /subscription_plans/{planId} {
+      allow get: if isValidId(planId);
+      allow list: if resource.data.active == true || isSuperAdmin();
+      allow create, update: if isSuperAdmin() && isValidId(planId) && isValidPlan(incoming());
+      allow delete: if isSuperAdmin() && isValidId(planId);
+    }
+
+    // User Profiles
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isSuperAdmin() || (isSignedIn() && request.auth.uid == uid));
+      allow list: if isSuperAdmin();
+      allow create: if isVerified() && isValidId(uid) && request.auth.uid == uid && isValidUserProfile(incoming(), uid);
+      allow update: if isValidId(uid) && isValidUserProfile(incoming(), uid) && (
+        isSuperAdmin() ||
+        (isVerified() && request.auth.uid == uid &&
+         incoming().uid == existing().uid &&
+         incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'restaurantId', 'role', 'updatedAt']))
+      );
+      allow delete: if isSuperAdmin() && isValidId(uid);
+    }
+
+    // Exact-email Staff Directory (no list allowed to prevent email scraping)
+    match /staff_directory/{key} {
+      allow get: if isVerified() && (
+        isSuperAdmin() ||
+        key == emailKey(request.auth.token.email)
+      );
+      allow list: if false;
+      allow create, update: if isValidId(key) && isValidStaffDirectory(incoming()) && (
+        isSuperAdmin() ||
+        isTenantManager(incoming().restaurantId)
+      );
+      allow delete: if isValidId(key) && (
+        isSuperAdmin() ||
+        isTenantManager(existing().restaurantId)
+      );
+    }
+
+    // Public non-PII Restaurant Branding (for Customer QR Menu)
+    match /restaurant_public/{restaurantId} {
+      allow get: if isValidId(restaurantId);
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(restaurantId) && isValidRestaurantPublic(incoming()) && (
+        isSuperAdmin() ||
+        (isVerified() &&
+         incoming().restaurantId == restaurantId &&
+         getAfter(/databases/$(database)/documents/restaurants/$(restaurantId)).data.ownerUid == request.auth.uid)
+      );
+      allow update: if isValidId(restaurantId) && isValidRestaurantPublic(incoming()) && (
+        isSuperAdmin() ||
+        (isRestaurantOwner(restaurantId) &&
+         incoming().restaurantId == existing().restaurantId &&
+         incoming().accessEnabled == existing().accessEnabled &&
+         incoming().subscriptionStatus == existing().subscriptionStatus &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'name', 'logoUrl', 'brandColor', 'accentColor', 'category',
+           'address', 'businessHours', 'currency', 'taxRate', 'googleReviewUrl',
+           'upiId', 'upiName', 'menuVisible', 'updatedAt'
+         ]))
+      );
+      allow delete: if isSuperAdmin() && isValidId(restaurantId);
+    }
+
+    // Restaurants (Private Tenant Record with Owner PII & Global Access Switch)
+    match /restaurants/{restaurantId} {
+      allow get: if isValidId(restaurantId) && (
+        isSuperAdmin() ||
+        (isVerified() && (
+          existing().ownerUid == request.auth.uid ||
+          exists(/databases/$(database)/documents/restaurants/$(restaurantId)/staff/$(request.auth.uid))
+        ))
+      );
+      allow list: if isSuperAdmin() || (isVerified() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isValidId(restaurantId) && isValidRestaurant(incoming()) && (
+        isSuperAdmin() ||
+        (isVerified() &&
+         incoming().restaurantId == restaurantId &&
+         incoming().ownerUid == request.auth.uid &&
+         incoming().ownerEmail == request.auth.token.email &&
+         (incoming().accessEnabled == false || autoApproveAllowed()))
+      );
+      allow update: if isValidId(restaurantId) && isValidRestaurant(incoming()) && (
+        isSuperAdmin() ||
+        (isRestaurantOwner(restaurantId) &&
+         incoming().restaurantId == existing().restaurantId &&
+         incoming().ownerUid == existing().ownerUid &&
+         incoming().accessEnabled == existing().accessEnabled &&
+         incoming().subscriptionStatus == existing().subscriptionStatus &&
+         incoming().subscriptionPlanId == existing().subscriptionPlanId &&
+         incoming().subscriptionExpiry == existing().subscriptionExpiry &&
+         incoming().diff(existing()).affectedKeys().hasOnly([
+           'name', 'ownerName', 'mobile', 'address', 'category', 'gstin',
+           'logoUrl', 'brandColor', 'accentColor', 'businessHours', 'currency',
+           'taxRate', 'receiptFooter', 'googleReviewUrl', 'upiId', 'upiName',
+           'menuVisible', 'voiceEnabled', 'voiceVolume', 'voiceGender',
+           'voiceRepeatSeconds', 'kitchenSoundEnabled', 'updatedAt'
+         ]))
+      );
+      allow delete: if isSuperAdmin() && isValidId(restaurantId);
+
+      // Staff subcollection
+      match /staff/{staffId} {
+        allow get: if isValidId(staffId) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && (isTenantMember(restaurantId) || (isVerified() && request.auth.uid == staffId)))
+        );
+        allow list: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId));
+        allow create: if isValidId(staffId) && isValidStaff(incoming()) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId)) ||
+          (isRestaurantAccessible(restaurantId) &&
+           isVerified() &&
+           staffId == request.auth.uid &&
+           incoming().email == request.auth.token.email &&
+           hasValidStaffInvite(restaurantId, incoming().email, incoming().role))
+        );
+        allow update: if isValidId(staffId) && isValidStaff(incoming()) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId) &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'role', 'active', 'assignedTableIds', 'linkedUid', 'updatedAt']))
+        );
+        allow delete: if isValidId(staffId) && (isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId)));
+      }
+
+      // Menu Categories (public read when accessible)
+      match /categories/{categoryId} {
+        allow get: if isValidId(categoryId) && (isSuperAdmin() || isRestaurantAccessible(restaurantId));
+        allow list: if isSuperAdmin() || isRestaurantAccessible(restaurantId);
+        allow create, update: if isValidId(categoryId) && isValidCategory(incoming()) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId))
+        );
+        allow delete: if isValidId(categoryId) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId))
+        );
+      }
+
+      // Menu Items (public read when accessible)
+      match /menu_items/{itemId} {
+        allow get: if isValidId(itemId) && (isSuperAdmin() || isRestaurantAccessible(restaurantId));
+        allow list: if isSuperAdmin() || isRestaurantAccessible(restaurantId);
+        allow create, update: if isValidId(itemId) && isValidMenuItem(incoming()) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId))
+        );
+        allow delete: if isValidId(itemId) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId))
+        );
+      }
+
+      // Tables
+      match /tables/{tableId} {
+        allow get: if isValidId(tableId) && (isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId)));
+        allow list: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId));
+        allow create: if isValidId(tableId) && isValidTable(incoming()) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId))
+        );
+        allow update: if isValidId(tableId) && isValidTable(incoming()) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId)) ||
+          (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId) &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'activeOrderId', 'updatedAt']))
+        );
+        allow delete: if isValidId(tableId) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId))
+        );
+      }
+
+      // Unguessable QR Tokens (exact get only, NO list)
+      match /qr_tokens/{tokenId} {
+        allow get: if isValidId(tokenId) && (isSuperAdmin() || isRestaurantAccessible(restaurantId));
+        allow list: if false;
+        allow create, update: if isValidId(tokenId) && isValidQrToken(incoming(), restaurantId) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId))
+        );
+        allow delete: if isValidId(tokenId) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId))
+        );
+      }
+
+      // Orders
+      match /orders/{orderId} {
+        allow get: if isValidId(orderId) && (isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId)));
+        allow list: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId));
+        allow create: if isValidId(orderId) && isValidOrder(incoming()) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId)) ||
+          (isRestaurantAccessible(restaurantId) &&
+           incoming().orderType == 'qr_dine_in' &&
+           incoming().status == 'new' &&
+           'qrToken' in incoming() &&
+           'tableId' in incoming() &&
+           'tableNumber' in incoming() &&
+           hasValidQrToken(restaurantId, incoming().qrToken, incoming().tableId, incoming().tableNumber))
+        );
+        allow update: if isValidId(orderId) && isValidOrder(incoming()) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId) &&
+           existing().status != 'cancelled' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'items', 'subtotal', 'taxAmount', 'discountAmount', 'grandTotal', 'notes', 'cancelledReason', 'statusHistory', 'updatedAt']))
+        );
+        allow delete: if isSuperAdmin() && isValidId(orderId);
+      }
+
+      // Guest Order Status Mirror (exact get only by unguessable trackingId)
+      match /order_status/{trackingId} {
+        allow get: if isValidId(trackingId) && (isSuperAdmin() || isRestaurantAccessible(restaurantId));
+        allow list: if false;
+        allow create: if isValidId(trackingId) && isValidOrderStatusMirror(incoming()) && (
+          isSuperAdmin() || isRestaurantAccessible(restaurantId)
+        );
+        allow update: if isValidId(trackingId) && isValidOrderStatusMirror(incoming()) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId))
+        );
+        allow delete: if isSuperAdmin() && isValidId(trackingId);
+      }
+
+      // Waiter Calls (real-time voice alerts)
+      match /waiter_calls/{callId} {
+        allow get: if isValidId(callId) && (isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId)));
+        allow list: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId));
+        allow create: if isValidId(callId) && isValidWaiterCall(incoming()) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId)) ||
+          (isRestaurantAccessible(restaurantId) &&
+           incoming().status == 'pending' &&
+           'qrToken' in incoming() &&
+           hasValidQrToken(restaurantId, incoming().qrToken, incoming().tableId, incoming().tableNumber))
+        );
+        allow update: if isValidId(callId) && isValidWaiterCall(incoming()) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId) &&
+           existing().status != 'completed' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'acceptedByName', 'acceptedAt', 'completedAt', 'note']))
+        );
+        allow delete: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId));
+      }
+
+      // Bills / POS Invoices
+      match /bills/{billId} {
+        allow get: if isValidId(billId) && (isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId)));
+        allow list: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId));
+        allow create: if isValidId(billId) && isValidBill(incoming()) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId))
+        );
+        allow update: if isValidId(billId) && isValidBill(incoming()) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId) &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['discountAmount', 'taxRate', 'taxAmount', 'grandTotal', 'splitCount', 'paymentMode', 'paymentStatus', 'paidAmount', 'upiRef', 'notes', 'updatedAt']))
+        );
+        allow delete: if isSuperAdmin() && isValidId(billId);
+      }
+
+      // Customers CRM
+      match /customers/{customerId} {
+        allow get: if isValidId(customerId) && (isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId)));
+        allow list: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId));
+        allow create, update: if isValidId(customerId) && isValidCustomer(incoming()) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId))
+        );
+        allow delete: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId));
+      }
+
+      // Notifications
+      match /notifications/{notifId} {
+        allow get: if isValidId(notifId) && (isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId)));
+        allow list: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId));
+        allow create: if isValidId(notifId) && isValidNotification(incoming()) && (
+          isSuperAdmin() || isRestaurantAccessible(restaurantId)
+        );
+        allow update: if isValidId(notifId) && isValidNotification(incoming()) && (
+          isSuperAdmin() ||
+          (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId) &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['read']))
+        );
+        allow delete: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId));
+      }
+
+      // Audit Logs (append-only for members; immutable)
+      match /audit_logs/{logId} {
+        allow get: if isValidId(logId) && (isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId)));
+        allow list: if isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantManager(restaurantId));
+        allow create: if isValidId(logId) && isValidAuditLog(incoming()) && (
+          isSuperAdmin() || (isRestaurantAccessible(restaurantId) && isTenantMember(restaurantId) && incoming().actorUid == request.auth.uid)
+        );
+        allow update, delete: if false;
+      }
+    }
+
+    // Subscription Payments Ledger (Super Admin controls; Owner can read own via profile restaurantId)
+    match /subscription_payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (isSuperAdmin() || (isVerified() && isRestaurantOwner(existing().restaurantId)));
+      allow list: if isSuperAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        resource.data.restaurantId == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.restaurantId
+      );
+      allow create, update: if isSuperAdmin() && isValidId(paymentId) && isValidSubscriptionPayment(incoming());
+      allow delete: if isSuperAdmin() && isValidId(paymentId);
+    }
+
+    // Public Support & Demo Inquiries
+    match /support_inquiries/{inquiryId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isValidId(inquiryId) && isValidSupportInquiry(incoming()) && incoming().status == 'open';
+      allow update: if isSuperAdmin() && isValidId(inquiryId) && isValidSupportInquiry(incoming());
+      allow delete: if isSuperAdmin() && isValidId(inquiryId);
+    }
+  }
+}

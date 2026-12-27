@@ -1,0 +1,6 @@
+{
+  "name": "RUNWAY 2",
+  "description": "Multi-restaurant white-label SaaS platform by ZXISTORE21.IN featuring QR ordering, real-time voice waiter alerts, kitchen display, POS billing, subscriptions, and private Super Admin control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
