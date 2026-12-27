@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { SpeedInsights } from '@vercel/speed-insights/react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   collection,
@@ -305,6 +306,7 @@ export default function App() {
     <ErrorBoundary>
       {renderContent()}
       <OfflineIndicator />
+      <SpeedInsights />
     </ErrorBoundary>
   );
 }
