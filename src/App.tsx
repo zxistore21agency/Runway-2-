@@ -10,6 +10,7 @@ import {
   setDoc,
   where,
 } from 'firebase/firestore';
+import { SpeedInsights } from '@vercel/speed-insights/react';
 import { auth, db, emailToKey, googleProvider, isSuperAdminEmail } from './firebase';
 import { PlatformSettings, SubscriptionPlan, UserProfile, UserRole } from './types';
 import { fetchActivePlans, STARTER_PLANS } from './services/dataService';
@@ -305,6 +306,7 @@ export default function App() {
     <ErrorBoundary>
       {renderContent()}
       <OfflineIndicator />
+      <SpeedInsights />
     </ErrorBoundary>
   );
 }
